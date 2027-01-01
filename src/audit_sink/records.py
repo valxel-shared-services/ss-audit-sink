@@ -60,7 +60,7 @@ class Record:
         """The audit event, or ValueError if this isn't one."""
         try:
             e = json.loads(self.raw)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ValueError(f"not JSON: {exc}") from exc
         if not isinstance(e, dict) or e.get("type") not in EVENT_TYPES or not isinstance(e.get("data"), dict):
             raise ValueError(f"not a {EVENT_TYPE} event")
@@ -68,8 +68,8 @@ class Record:
             if not e.get(f):
                 raise ValueError(f"missing {f}")
         try:
-            datetime.fromisoformat(str(e["time"]))
-        except ValueError as exc:
+            datetime.fromisoformat(str(e["time"])).timestamp()
+        except (ValueError, OverflowError) as exc:
             raise ValueError("time is not an ISO 8601 timestamp") from exc
         found = problems(e)
         if found:
@@ -80,7 +80,7 @@ class Record:
         """The record as one line of an archive file: the event as sent, with where it came from."""
         try:
             value: Any = json.loads(self.raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             value = self.raw.decode("utf-8", errors="replace")
         return {
             "topic": self.topic,

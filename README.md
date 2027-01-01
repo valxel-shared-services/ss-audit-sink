@@ -38,8 +38,14 @@ A product owns its own audit contract: a new product's governance repo starts wi
 one at `contracts/audit/`, and the product changes it there. Its components are held to that copy,
 and its sink validates against it: mount the file and set `AUDIT_SINK_SCHEMA_FILE` to its path.
 
-Messages that aren't valid audit events, schema included, are kept in `audit_rejects` with the
-reason, and archived as sent; nothing is dropped.
+Messages that aren't valid audit events, schema included, or that Postgres can't store (a NUL
+character), are kept in `audit_rejects` with the reason, and archived as sent; nothing is dropped.
+Any other database error is retried.
+
+An event sent again with the same `id`, after a lost acknowledgement, is stored again: every
+delivery is evidence. Query and count from the view `audit_events_unique`, which shows an exact
+repeat once. An `id` that arrives with different content stays visible in full and is listed in
+`audit_event_conflicts`: that is a producer's bug, or tampering.
 
 ## Tamper evidence
 
@@ -52,7 +58,11 @@ reason, and archived as sent; nothing is dropped.
   `audit-sink run` does it every `AUDIT_SINK_ANCHOR_INTERVAL_S` (default an hour), and
   `audit-sink anchor` does it once. `audit-sink verify` checks every anchored row is still there
   with its anchored hash. Rows written since the last anchor have the chain's protection only.
-- Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE` on `audit_events`. Keep table ownership with
+- An intact chain doesn't show what never arrived. `GET /verify` and `audit-sink verify` also report
+  jumps in each partition's offsets (`gaps`), rejects, repeats and conflicts. They don't fail the
+  check: a gap can be an aborted transaction as well as records Kafka expired.
+- Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE` on `audit_events`, and on `audit_rejects` but for
+  marking a reject replayed once. Keep table ownership with
   a separate role and run the sink as a writer that may only add rows, so disabling the triggers
   takes a different credential: as the owner, `audit-sink setup --grant-to <writer>`; then run the
   sink as the writer with `AUDIT_SINK_SETUP=false`.
@@ -65,14 +75,14 @@ reason, and archived as sent; nothing is dropped.
 ```sql
 -- Who accessed patient p-102, and through which service?
 SELECT time, actor_id, actor_type, on_behalf_of, service, action, outcome
-FROM audit_events WHERE resource_ids @> ARRAY['p-102'] ORDER BY time;
+FROM audit_events_unique WHERE resource_ids @> ARRAY['p-102'] ORDER BY time;
 
 -- Everything one person did last week
 SELECT time, action, resource_type, resource_ids, outcome
-FROM audit_events WHERE actor_id = 'nurse-7' AND time > now() - interval '7 days' ORDER BY time;
+FROM audit_events_unique WHERE actor_id = 'nurse-7' AND time > now() - interval '7 days' ORDER BY time;
 
 -- Refusals (missing scopes, rate limits, blocked model requests)
-SELECT time, service, action, actor_id, event->'data'->>'reason' FROM audit_events WHERE outcome = 'denied';
+SELECT time, service, action, actor_id, event->'data'->>'reason' FROM audit_events_unique WHERE outcome = 'denied';
 ```
 
 `trace_id` links each record to its trace in OpenChoreo's observability view.
@@ -113,9 +123,10 @@ uv run audit-sink replay-rejects --topic emr.audit.v1   # publish them again: th
 | `AUDIT_SINK_FORWARD_SIGNING_KEY` | | Signs each body: `X-Valxel-Signature: sha256=<HMAC>` |
 | `AUDIT_SINK_FORWARD_WORKSPACES`, `AUDIT_SINK_FORWARD_UNSCOPED` | `[]`, `false` | Only these workspaces' records (the tool's own sink serves many customers); records naming none too |
 
-Metrics: `audit_sink_records_total{destination,result}` (written, rejected, duplicate),
+Metrics: `audit_sink_records_total{destination,result}` (written, rejected, duplicate, conflict), `audit_sink_offset_gaps_total`,
 `audit_sink_failures_total{destination}`, `audit_sink_last_success_timestamp_seconds{destination}`.
-Alert when a destination hasn't succeeded for longer than its batch interval, and on consumer lag.
+Anchoring reports as the destination `anchors`. Alert on the first `rejected` or `conflict`, on a gap,
+when a destination hasn't succeeded for longer than its batch interval, and on consumer lag.
 
 ## The customer's SIEM
 

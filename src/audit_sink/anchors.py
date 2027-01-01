@@ -23,6 +23,7 @@ from typing import Any
 import psycopg
 
 from . import postgres
+from .worker import FAILURES, LAST_OK
 
 log = logging.getLogger("audit_sink")
 
@@ -135,6 +136,8 @@ def loop(
         try:
             with conn_factory() as conn:
                 n = anchor_all(conn, anchors)
+            LAST_OK.labels("anchors").set_to_current_time()
             log.info("anchored %d partition heads", n)
         except Exception:  # the next round tries again; the chain still has its own protection
+            FAILURES.labels("anchors").inc()
             log.exception("anchoring failed")

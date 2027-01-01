@@ -117,3 +117,82 @@ def test_the_writer_role_adds_rows_but_cannot_change_the_tables_or_their_trigger
         db.execute("RESET ROLE")
         db.execute(f"DROP OWNED BY {role}")
         db.execute(f"DROP ROLE {role}")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        event(ids=("p\x00",)),
+        event(ids=("p\ud800",)),
+        event(details={"n\x00": 1}),
+        b'{"a":' * 200_000,
+        {**event(), "time": "0001-01-01T00:00:00"},
+    ],
+    ids=["nul", "surrogate", "nul-key", "nested", "time"],
+)
+def test_a_record_that_can_never_be_stored_is_set_aside_alone(db: Any, bad: Any) -> None:
+    s = sink(db)
+    batch = [record(0), record(1, bad), record(2)]
+    out = s.write(batch)
+    assert (out.events, out.rejects, out.gaps) == (2, 1, 0)
+    assert postgres.verify(db, "audit.v1", 0) == (2, None)
+    assert s.write(batch).duplicates == 3  # a restart before the commit adds no second copy
+    assert all(r.line() for r in batch)  # and the archive takes it too
+
+
+def test_a_database_problem_is_retried_never_filed_as_a_reject(db: Any) -> None:
+    s = sink(db)
+    db.execute("ALTER TABLE audit_events RENAME COLUMN action TO gone")
+    with pytest.raises(psycopg.errors.UndefinedColumn):
+        s.write([record(0)])
+    db.execute("ALTER TABLE audit_events RENAME COLUMN gone TO action")
+    db.execute("ALTER TABLE audit_rejects RENAME TO away")
+    with pytest.raises(psycopg.errors.UndefinedTable):  # nor is a reject that couldn't be kept skipped
+        s.write([record(0), record(1, b"junk")])
+    db.execute("ALTER TABLE away RENAME TO audit_rejects")
+    assert (s.write([record(0), record(1, b"junk")]).rejects, postgres.verify(db, "audit.v1", 0)[0]) == (1, 1)
+
+
+def test_a_resent_event_counts_once_and_a_conflicting_one_is_flagged(db: Any) -> None:
+    s = sink(db)
+    e = event()
+    other = {**e, "data": {**e["data"], "outcome": "denied"}}
+    elsewhere = {**other, "source": "emr/billing"}  # another source's ids are its own
+    assert s.write([record(0, e), record(7, e, partition=1), record(1, elsewhere)]).conflicts == 0
+    assert db.execute("SELECT count(*) FROM audit_events").fetchone()[0] == 3  # every delivery is kept
+    assert db.execute("SELECT count(*) FROM audit_events_unique").fetchone()[0] == 2
+    assert postgres.completeness(db) == {"rejects": 0, "repeats": 1, "conflicts": 0}
+    assert s.write([record(2, other)]).conflicts == 1
+    assert db.execute("SELECT count(*) FROM audit_events_unique").fetchone()[0] == 3  # both versions show
+    assert db.execute(
+        "SELECT source, event_id, versions, deliveries FROM audit_event_conflicts"
+    ).fetchall() == [("emr/care", e["id"], 2, 3)]
+
+
+def test_offsets_that_never_arrived_are_reported(db: Any) -> None:
+    s = sink(db)
+    assert s.write([record(5), record(6, b"junk"), record(7)]).gaps == 0  # a reject isn't a gap
+    assert s.write([record(500)]).gaps == 1
+    assert postgres.gaps(db, "audit.v1", 0) == [(8, 499)]
+    assert postgres.verify(db, "audit.v1", 0) == (3, None)
+
+
+@pytest.mark.parametrize("n", [1e16, 1e300, 0.1, 1e-7, 1.0, -0.0])
+def test_numbers_verify_as_postgres_returns_them(db: Any, n: float) -> None:
+    s = sink(db)
+    s.write([record(0, event(details={"n": n})), record(1)])
+    assert postgres.verify(db, "audit.v1", 0) == (2, None)
+
+
+def test_a_reject_can_only_be_marked_replayed_once(db: Any) -> None:
+    s = sink(db)
+    s.write([record(0, b"junk")])
+    postgres.mark_replayed(db, "audit.v1", [(0, 0)])
+    for stmt in (
+        "UPDATE audit_rejects SET replayed_at = NULL",
+        "UPDATE audit_rejects SET reason = 'x'",
+        "DELETE FROM audit_rejects",
+        "TRUNCATE audit_rejects",
+    ):
+        with pytest.raises(psycopg.errors.RaiseException, match="append-only"):
+            db.execute(stmt)

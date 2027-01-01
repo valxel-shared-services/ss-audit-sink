@@ -192,8 +192,12 @@ def create_app(workers: list[Worker], *, verify_conn: Any = None, stale_after: f
                     "partition": partition,
                     "checked": n,
                     "break": broken.__dict__ if broken else None,
+                    "gaps": postgres.gaps(verify_conn, topic, partition),
                 }
             )
-        return JSONResponse({"intact": ok, "partitions": results}, status_code=200 if ok else 409)
+        return JSONResponse(
+            {"intact": ok, "partitions": results, **postgres.completeness(verify_conn)},
+            status_code=200 if ok else 409,
+        )
 
     return app

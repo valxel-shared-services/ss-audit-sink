@@ -96,10 +96,12 @@ def main(argv: list[str] | None = None) -> int:
                         "partition": partition,
                         "checked": n,
                         "break": broken.__dict__ if broken else None,
+                        "gaps": postgres.gaps(conn, topic, partition),
                         "anchors": "not configured" if against is None else (against or "consistent"),
                     }
                 )
             )
+        print(json.dumps(postgres.completeness(conn)))
         return 0 if ok else 1
     if args.cmd == "replay-rejects":
         return replay_rejects(conn, settings, args.topic, dry_run=args.dry_run)
@@ -158,6 +160,8 @@ def _add(total: postgres.Written, w: postgres.Written) -> None:
     total.events += w.events
     total.rejects += w.rejects
     total.duplicates += w.duplicates
+    total.conflicts += w.conflicts
+    total.gaps += w.gaps
 
 
 if __name__ == "__main__":  # pragma: no cover
