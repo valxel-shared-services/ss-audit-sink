@@ -195,7 +195,7 @@ def test_health_readiness_metrics_and_verify(db: Any) -> None:
         assert "audit_sink_records_total" in c.get("/metrics").text
         v = c.get("/verify").json()
         assert v["intact"] and v["partitions"] == [
-            {"topic": "audit.v1", "partition": 0, "checked": 3, "break": None}
+            {"topic": "audit.v1", "partition": 0, "checked": 3, "break": None, "gaps": []}
         ]
         db.execute("ALTER TABLE audit_events DISABLE TRIGGER audit_events_no_change")
         db.execute('DELETE FROM audit_events WHERE "offset" = 1')

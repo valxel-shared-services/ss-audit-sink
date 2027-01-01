@@ -23,6 +23,7 @@ log = logging.getLogger("audit_sink")
 
 EVENTS = Counter("audit_sink_records_total", "Records handled", ["destination", "result"])
 FAILURES = Counter("audit_sink_failures_total", "Writes that failed and will be retried", ["destination"])
+GAPS = Counter("audit_sink_offset_gaps_total", "Jumps in a partition's offsets: records that never arrived")
 LAST_OK = Gauge("audit_sink_last_success_timestamp_seconds", "Last successful write", ["destination"])
 
 Offsets = dict[tuple[str, int], int]  # (topic, partition) -> next offset to read
@@ -50,6 +51,8 @@ class PostgresDestination:
         EVENTS.labels(self.name, "written").inc(out.events)
         EVENTS.labels(self.name, "rejected").inc(out.rejects)
         EVENTS.labels(self.name, "duplicate").inc(out.duplicates)
+        EVENTS.labels(self.name, "conflict").inc(out.conflicts)
+        GAPS.inc(out.gaps)
         done: Offsets = {}
         for r in self.buffer:
             done[(r.topic, r.partition)] = max(done.get((r.topic, r.partition), 0), r.offset + 1)

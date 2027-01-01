@@ -7,7 +7,14 @@ holding the same partition during a rebalance can't fork the chain. Triggers ref
 DELETE and TRUNCATE; grant the sink's database role INSERT and SELECT only, and keep table
 ownership with a separate role.
 
-Messages that aren't audit events are kept in `audit_rejects` with the reason, not dropped.
+Messages that aren't audit events, or that Postgres can never store (a NUL character, say), are kept
+in `audit_rejects` with the reason, not dropped. Any other database error is raised, so the batch is
+retried: an outage or a missing permission never turns a good record into a reject.
+
+Producers resend an event whose acknowledgement they lost, with the same id, so one event can arrive
+at two offsets. Both rows stay, as evidence and as links of the chain; `audit_events_unique` shows an
+exact repeat once, and `audit_event_conflicts` lists ids that came with different content.
+
 `replayable` finds the ones refused only for an event type the sink now accepts (valxel.audit.v1
 before this sink knew it), so `audit-sink replay-rejects` can publish them to the topic again: they
 join the chain at new offsets, never rewriting it.
@@ -16,6 +23,7 @@ join the chain at new offsets, never rewriting it.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +33,8 @@ from psycopg.types.json import Jsonb
 
 from .chain import GENESIS, link
 from .records import Record
+
+log = logging.getLogger("audit_sink")
 
 SCHEMA = (
     """
@@ -82,6 +92,34 @@ SCHEMA = (
     "DROP TRIGGER IF EXISTS audit_events_no_truncate ON audit_events",
     """CREATE TRIGGER audit_events_no_truncate BEFORE TRUNCATE ON audit_events
        FOR EACH STATEMENT EXECUTE FUNCTION audit_append_only()""",
+    # A reject is evidence too: it can only be marked replayed, once.
+    "DROP TRIGGER IF EXISTS audit_rejects_no_change ON audit_rejects",
+    """CREATE TRIGGER audit_rejects_no_change BEFORE UPDATE ON audit_rejects FOR EACH ROW
+       WHEN (OLD.replayed_at IS NOT NULL OR (OLD.topic, OLD.partition, OLD."offset", OLD.reason, OLD.raw,
+             OLD.received_at) IS DISTINCT FROM (NEW.topic, NEW.partition, NEW."offset", NEW.reason, NEW.raw,
+             NEW.received_at))
+       EXECUTE FUNCTION audit_append_only()""",
+    "DROP TRIGGER IF EXISTS audit_rejects_no_delete ON audit_rejects",
+    """CREATE TRIGGER audit_rejects_no_delete BEFORE DELETE ON audit_rejects
+       FOR EACH ROW EXECUTE FUNCTION audit_append_only()""",
+    "DROP TRIGGER IF EXISTS audit_rejects_no_truncate ON audit_rejects",
+    """CREATE TRIGGER audit_rejects_no_truncate BEFORE TRUNCATE ON audit_rejects
+       FOR EACH STATEMENT EXECUTE FUNCTION audit_append_only()""",
+    # Hides only an exact repeat, so content that differs under one id always stays visible.
+    """
+    CREATE OR REPLACE VIEW audit_events_unique AS
+    SELECT e.* FROM audit_events e WHERE NOT EXISTS (
+        SELECT 1 FROM audit_events d
+        WHERE d.event_id = e.event_id AND d.event = e.event
+          AND (d.received_at, d.topic, d.partition, d."offset")
+            < (e.received_at, e.topic, e.partition, e."offset")
+    )
+    """,
+    """
+    CREATE OR REPLACE VIEW audit_event_conflicts AS
+    SELECT event->>'source' AS source, event_id, count(DISTINCT event) AS versions, count(*) AS deliveries
+    FROM audit_events GROUP BY 1, 2 HAVING count(DISTINCT event) > 1
+    """,
 )
 
 
@@ -110,6 +148,7 @@ def grant(conn: psycopg.Connection[Any], role: str, password: str = "") -> None:
             verb = sql.SQL("ALTER ROLE") if exists else sql.SQL("CREATE ROLE")
             conn.execute(ddl(verb, who, sql.SQL("WITH LOGIN PASSWORD"), sql.Literal(password)))
         conn.execute(ddl(sql.SQL("GRANT SELECT, INSERT ON audit_events TO"), who))
+        conn.execute(ddl(sql.SQL("GRANT SELECT ON audit_events_unique, audit_event_conflicts TO"), who))
         conn.execute(ddl(sql.SQL("GRANT SELECT, INSERT, UPDATE (replayed_at) ON audit_rejects TO"), who))
 
 
@@ -117,7 +156,9 @@ def grant(conn: psycopg.Connection[Any], role: str, password: str = "") -> None:
 class Written:
     events: int = 0
     rejects: int = 0
-    duplicates: int = 0
+    duplicates: int = 0  # the same Kafka record again
+    conflicts: int = 0  # an id already stored with different content
+    gaps: int = 0  # jumps in a partition's offsets
 
 
 class PostgresSink:
@@ -136,22 +177,41 @@ class PostgresSink:
             for (topic, partition), rows in sorted(by_partition.items()):
                 self.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s), %s)", (topic, partition))
                 prev = self._last_hash(topic, partition)
+                last = self._last_offset(topic, partition)
                 for r in sorted(rows, key=lambda r: r.offset):
                     if self._seen(r):
                         out.duplicates += 1
                         continue
+                    if last is not None and r.offset > last + 1:
+                        out.gaps += 1
+                        log.warning(
+                            "offsets %d-%d of %s/%d never arrived", last + 1, r.offset - 1, topic, partition
+                        )
+                    last = r.offset if last is None else max(last, r.offset)
                     try:
-                        event = r.event()
-                    except ValueError as exc:
+                        # A savepoint: a record Postgres can't store is undone alone, not with its batch.
+                        with self.conn.transaction():
+                            event = self._as_stored(r.event())
+                            h = link(prev, topic, partition, r.offset, event)
+                            conflict = self._conflicts(event)
+                            self._insert(r, event, prev, h)
+                    except (ValueError, psycopg.DataError, psycopg.errors.ProgramLimitExceeded) as exc:
                         self.conn.execute(
                             'INSERT INTO audit_rejects (topic, partition, "offset", reason, raw)'
                             " VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
-                            (topic, partition, r.offset, str(exc)[:500], r.raw),
+                            (topic, partition, r.offset, _printable(exc), r.raw),
                         )
                         out.rejects += 1
                         continue
-                    h = link(prev, topic, partition, r.offset, event)
-                    self._insert(r, event, prev, h)
+                    if conflict:
+                        out.conflicts += 1
+                        log.warning(
+                            "event %s at %s/%d/%d differs from the one stored under its id",
+                            ascii(event["id"]),
+                            topic,
+                            partition,
+                            r.offset,
+                        )
                     prev = h
                     out.events += 1
         return out
@@ -163,6 +223,31 @@ class PostgresSink:
             (topic, partition),
         ).fetchone()
         return str(row[0]) if row else GENESIS
+
+    def _last_offset(self, topic: str, partition: int) -> int | None:
+        row = self.conn.execute(
+            'SELECT greatest((SELECT max("offset") FROM audit_events WHERE topic = %s AND partition = %s),'
+            ' (SELECT max("offset") FROM audit_rejects WHERE topic = %s AND partition = %s))',
+            (topic, partition) * 2,
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
+    def _as_stored(self, event: dict[str, Any]) -> dict[str, Any]:
+        """The event as Postgres gives it back (1e16 returns as an integer), which is what verify hashes."""
+        row = self.conn.execute("SELECT %s::jsonb", (Jsonb(event),)).fetchone()
+        assert row is not None
+        stored: dict[str, Any] = row[0]
+        return stored
+
+    def _conflicts(self, event: dict[str, Any]) -> bool:
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM audit_events WHERE event_id = %s AND event->>'source' IS NOT DISTINCT FROM %s"
+                " AND event <> %s LIMIT 1",
+                (str(event["id"]), event.get("source"), Jsonb(event)),
+            ).fetchone()
+            is not None
+        )
 
     def _seen(self, r: Record) -> bool:
         return (
@@ -209,6 +294,11 @@ class PostgresSink:
         )
 
 
+def _printable(exc: Exception) -> str:
+    """The reason as text Postgres always stores: the error may quote what it couldn't."""
+    return str(exc).encode("ascii", "backslashreplace").decode().replace("\0", "\\0")[:500]
+
+
 @dataclass(frozen=True)
 class Break:
     topic: str
@@ -232,6 +322,30 @@ def verify(conn: psycopg.Connection[Any], topic: str, partition: int) -> tuple[i
     return n, None
 
 
+def gaps(conn: psycopg.Connection[Any], topic: str, partition: int) -> list[tuple[int, int]]:
+    """Offset ranges (first, last) between stored records that never arrived. Not proof of loss: an aborted
+    transaction leaves one too. Kafka expiring records while the sink was down looks the same."""
+    rows = conn.execute(
+        'SELECT prev + 1, "offset" - 1 FROM (SELECT "offset", lag("offset") OVER (ORDER BY "offset") AS prev'
+        ' FROM (SELECT "offset" FROM audit_events WHERE topic = %s AND partition = %s'
+        ' UNION SELECT "offset" FROM audit_rejects WHERE topic = %s AND partition = %s) o) g'
+        ' WHERE "offset" > prev + 1 ORDER BY 1',
+        (topic, partition) * 2,
+    ).fetchall()
+    return [(int(a), int(b)) for a, b in rows]
+
+
+def completeness(conn: psycopg.Connection[Any]) -> dict[str, int]:
+    """What an intact chain doesn't say: rejects never replayed, exact repeats, and conflicting ids."""
+    row = conn.execute(
+        "SELECT (SELECT count(*) FROM audit_rejects WHERE replayed_at IS NULL),"
+        " (SELECT count(*) FROM audit_events) - (SELECT count(*) FROM audit_events_unique),"
+        " (SELECT count(*) FROM audit_event_conflicts)"
+    ).fetchone()
+    assert row is not None
+    return {"rejects": int(row[0]), "repeats": int(row[1]), "conflicts": int(row[2])}
+
+
 def _rows(conn: psycopg.Connection[Any], topic: str, partition: int) -> Iterator[tuple[int, Any, str, str]]:
     with conn.transaction(), conn.cursor(name="audit_verify") as cur:
         cur.execute(
@@ -244,7 +358,10 @@ def _rows(conn: psycopg.Connection[Any], topic: str, partition: int) -> Iterator
 
 
 def partitions(conn: psycopg.Connection[Any]) -> list[tuple[str, int]]:
-    rows = conn.execute("SELECT DISTINCT topic, partition FROM audit_events ORDER BY 1, 2").fetchall()
+    rows = conn.execute(
+        "SELECT topic, partition FROM audit_events"
+        " UNION SELECT topic, partition FROM audit_rejects ORDER BY 1, 2"
+    ).fetchall()
     return [(str(t), int(p)) for t, p in rows]
 
 
